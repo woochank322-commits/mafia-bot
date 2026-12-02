@@ -385,8 +385,9 @@ def start_night_phase(group_id: str, game: dict) -> None:
     game["night_actions"] = {
         "kill": None,
         "heal": None,
-        "investigate": {},  # police_uid -> target_uid
+        "investigate_target": None,  # 경찰 팀 공용 조사 대상 1명(user_id)
     }
+    game["acted_roles"] = set()
     game["acted_users"] = set()
 
     player_list_str = format_player_list(game)
@@ -412,7 +413,7 @@ def start_night_phase(group_id: str, game: dict) -> None:
             push_text(
                 uid,
                 f"🔍 [경찰 전용] 조사할 대상의 닉네임을 입력하세요. (2분)\n"
-                f"예) /조사 김철수\n"
+                f"예) /조사 김철수 (하룻밤 총 1명 조사, 마지막 입력 대상 적용)\n"
                 f"동료 연락: /무전 [할 말]\n\n{player_list_str}",
             )
         elif role == "의사":
@@ -435,16 +436,16 @@ def resolve_night_phase(group_id: str, game: dict) -> None:
     cancel_phase_timers(game)
     kill_uid = game["night_actions"]["kill"]
     heal_uid = game["night_actions"]["heal"]
-    inv_map: dict[str, str] = game["night_actions"]["investigate"]
+    inv_target_uid = game["night_actions"]["investigate_target"]
 
-    # 경찰 조사 결과 전송 (생존한 경찰에게 전달)
-    for police_uid, target_uid in inv_map.items():
-        police_p = game["players"].get(police_uid)
-        if police_p and police_p["alive"] and police_p["role"] == "경찰":
-            target_name = game["players"][target_uid]["name"]
-            is_mafia = game["players"][target_uid]["role"] == "마피아"
-            res = "마피아가 맞습니다! 🔫" if is_mafia else "마피아가 아닙니다. 👤"
-            push_text(police_uid, f"🔍 조사 결과: [{target_name}]님은 {res}")
+    # 경찰 조사 결과 전송 (하룻밤 총 1명 조사 결과를 생존한 경찰에게 전달)
+    if inv_target_uid and inv_target_uid in game["players"]:
+        target_name = game["players"][inv_target_uid]["name"]
+        is_mafia = game["players"][inv_target_uid]["role"] == "마피아"
+        res = "마피아가 맞습니다! 🔫" if is_mafia else "마피아가 아닙니다. 👤"
+        for police_uid, p in game["players"].items():
+            if p["alive"] and p["role"] == "경찰":
+                push_text(police_uid, f"🔍 조사 결과: [{target_name}]님은 {res}")
 
     # 밤 사망 및 치료 판정
     if kill_uid and kill_uid == heal_uid:
@@ -526,6 +527,7 @@ def handle_message(event):
                     "players": {},
                     "votes": {},
                     "night_actions": {},
+                    "acted_roles": set(),
                     "acted_users": set(),
                 }
                 reply_text(
@@ -725,19 +727,24 @@ def handle_message(event):
 
             if role == "마피아":
                 game["night_actions"]["kill"] = target_uid
+                game["acted_roles"].add("마피아")
+                game["acted_users"].add(user_id)
             elif role == "의사":
                 game["night_actions"]["heal"] = target_uid
+                game["acted_roles"].add("의사")
+                game["acted_users"].add(user_id)
             elif role == "경찰":
-                game["night_actions"]["investigate"][user_id] = target_uid
+                game["night_actions"]["investigate_target"] = target_uid
+                game["acted_roles"].add("경찰")
+                game["acted_users"].add(user_id)
 
-            game["acted_users"].add(user_id)
             reply_text(event.reply_token, f"✅ [{game['players'][target_uid]['name']}]님을 선택했습니다.")
 
-            needed_users = {
-                uid for uid, p in game["players"].items()
+            active_roles = {
+                p["role"] for p in game["players"].values()
                 if p["alive"] and p["role"] in ("마피아", "경찰", "의사")
             }
-            if needed_users.issubset(game["acted_users"]):
+            if active_roles.issubset(game["acted_roles"]):
                 resolve_night_phase(gid, game)
 
 
