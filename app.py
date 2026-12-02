@@ -1,3 +1,4 @@
+import logging
 import os
 import random
 import threading
@@ -19,6 +20,9 @@ from linebot.v3.webhooks import MessageEvent, TextMessageContent
 
 load_dotenv()
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 CHANNEL_ACCESS_TOKEN = (os.getenv("LINE_CHANNEL_ACCESS_TOKEN") or "").strip()
 CHANNEL_SECRET = (os.getenv("LINE_CHANNEL_SECRET") or "").strip()
 
@@ -30,15 +34,20 @@ ROLE_COUNTS = {
     "시민": 1,
 }
 
-INTRO_DURATION_SEC = 60   # 게임 시작 직후 동료 확인 및 연락 시간 1분
-DAY_DURATION_SEC = 180     # 낮 3분
-VOTE_DURATION_SEC = 20     # 투표시간 20초
-NIGHT_DURATION_SEC = 60    # 밤 1분
-WARNING_LEAD_SEC = 10      # 종료 10초 전 예고
+INTRO_DURATION_SEC = 60    # 게임 시작 직후 동료 확인 및 연락 시간 1분
+DAY_DURATION_SEC = 180      # 낮 3분
+VOTE_DURATION_SEC = 20      # 투표시간 20초
+NIGHT_DURATION_SEC = 60     # 밤 1분
+WARNING_LEAD_SEC = 10       # 종료 10초 전 예고
 
 app = Flask(__name__)
 configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
-handler = WebhookHandler(CHANNEL_SECRET)
+
+if CHANNEL_SECRET:
+    handler = WebhookHandler(CHANNEL_SECRET)
+else:
+    handler = None
+    logger.warning("LINE_CHANNEL_SECRET is empty. Set it in Render Environment Variables.")
 
 game_lock = threading.Lock()
 # group_id -> game_state dict
@@ -48,13 +57,22 @@ user_active_game: dict[str, str] = {}
 
 
 def reply_text(reply_token: str, text: str) -> None:
-    with ApiClient(configuration) as api_client:
-        MessagingApi(api_client).reply_message(
-            ReplyMessageRequest(reply_token=reply_token, messages=[TextMessage(text=text)])
-        )
+    if not CHANNEL_ACCESS_TOKEN:
+        logger.warning("LINE_CHANNEL_ACCESS_TOKEN is missing; cannot send reply.")
+        return
+    try:
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(reply_token=reply_token, messages=[TextMessage(text=text)])
+            )
+    except Exception:
+        logger.exception("Failed to reply message")
 
 
 def push_text(to_id: str, text: str) -> bool:
+    if not CHANNEL_ACCESS_TOKEN:
+        logger.warning("LINE_CHANNEL_ACCESS_TOKEN is missing; cannot push message.")
+        return False
     try:
         with ApiClient(configuration) as api_client:
             MessagingApi(api_client).push_message(
@@ -62,10 +80,13 @@ def push_text(to_id: str, text: str) -> bool:
             )
         return True
     except Exception:
+        logger.exception("Failed to push message to %s", to_id)
         return False
 
 
 def get_group_member_name(group_id: str, user_id: str) -> str:
+    if not CHANNEL_ACCESS_TOKEN:
+        return user_id[-4:]
     try:
         with ApiClient(configuration) as api_client:
             profile = MessagingApi(api_client).get_group_member_profile(group_id, user_id)
@@ -349,6 +370,9 @@ def health():
 
 @app.route("/callback", methods=["POST"])
 def callback():
+    if handler is None:
+        logger.error("Webhook received but LINE_CHANNEL_SECRET is not configured.")
+        abort(500)
     signature = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
     try:
@@ -358,7 +382,6 @@ def callback():
     return "OK", 200
 
 
-@handler.add(MessageEvent, message=TextMessageContent)
 def handle_message(event):
     source = event.source
     user_id = getattr(source, "user_id", None)
@@ -586,6 +609,10 @@ def handle_message(event):
             }
             if needed_users.issubset(game["acted_users"]):
                 resolve_night_phase(gid, game)
+
+
+if handler is not None:
+    handler.add(MessageEvent, message=TextMessageContent)(handle_message)
 
 
 if __name__ == "__main__":
