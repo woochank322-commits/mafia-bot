@@ -69,8 +69,14 @@ def reply_text(reply_token: str, text: str) -> None:
             MessagingApi(api_client).reply_message(
                 ReplyMessageRequest(reply_token=reply_token, messages=[TextMessage(text=text)])
             )
-    except Exception:
-        logger.exception("Failed to reply message")
+    except Exception as e:
+        logger.error(
+            "Failed to reply message | type=%s status=%s body=%s err=%s",
+            type(e).__name__,
+            getattr(e, "status", None),
+            getattr(e, "body", None),
+            e,
+        )
 
 
 def push_text(to_id: str, text: str) -> bool:
@@ -83,8 +89,15 @@ def push_text(to_id: str, text: str) -> bool:
                 PushMessageRequest(to=to_id, messages=[TextMessage(text=text)])
             )
         return True
-    except Exception:
-        logger.exception("Failed to push message to %s", to_id)
+    except Exception as e:
+        logger.error(
+            "Failed to push message to %s | type=%s status=%s body=%s err=%s",
+            to_id,
+            type(e).__name__,
+            getattr(e, "status", None),
+            getattr(e, "body", None),
+            e,
+        )
         return False
 
 
