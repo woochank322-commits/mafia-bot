@@ -28,19 +28,20 @@ logger = logging.getLogger(__name__)
 CHANNEL_ACCESS_TOKEN = (os.getenv("LINE_CHANNEL_ACCESS_TOKEN") or "").strip()
 CHANNEL_SECRET = (os.getenv("LINE_CHANNEL_SECRET") or "").strip()
 
-REQUIRED_PLAYERS = 4
+REQUIRED_PLAYERS = 12
 ROLE_COUNTS = {
-    "마피아": 1,
-    "경찰": 1,
+    "마피아": 3,
+    "경찰": 2,
     "의사": 1,
-    "시민": 1,
+    "시민": 6,
 }
 
 INTRO_DURATION_SEC = 60     # 게임 시작 직후 동료 확인 및 연락 시간 1분
 DAY_DURATION_SEC = 300      # 낮 5분
 VOTE_DURATION_SEC = 60      # 투표시간 1분
-NIGHT_DURATION_SEC = 180    # 밤 3분
+NIGHT_DURATION_SEC = 120    # 밤 2분
 WARNING_LEAD_SEC = 10       # 종료 10초 전 예고
+COMMS_ALLOWED_PHASES = {"INTRO", "NIGHT"}
 
 app = Flask(__name__)
 configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
@@ -54,7 +55,7 @@ else:
 game_lock = threading.Lock()
 # group_id -> game_state dict
 games: dict[str, dict] = {}
-# user_id -> 현재 참여 중인 group_id (1:1 밤 행동 매핑용)
+# user_id -> 현재 참여 중인 group_id (1:1 밤 행동 및 동료 중계 매핑용)
 user_active_game: dict[str, str] = {}
 
 
@@ -189,6 +190,39 @@ def find_player_by_name(game: dict, name_query: str, prefer_alive: bool = False)
     return None
 
 
+def relay_to_peers(game: dict, sender_uid: str, message_text: str) -> tuple[bool, str]:
+    """시작 후 1분 연락 시간 또는 밤 시간에 생존한 같은 직업 동료에게 메시지 중계"""
+    phase = game.get("phase")
+    if phase not in COMMS_ALLOWED_PHASES:
+        return False, "⚠️ 낮 토론 및 투표 시간에는 /무전을 사용할 수 없습니다. (시작 후 1분 연락 시간 및 밤 시간 전용)"
+
+    sender = game["players"].get(sender_uid)
+    if not sender or not sender["alive"]:
+        return False, "⚠️ 생존한 참가자만 동료에게 메시지를 보낼 수 있습니다."
+
+    role = sender["role"]
+    if role not in ("마피아", "경찰"):
+        return False, "⚠️ 동료 연락 중계는 마피아와 경찰만 사용할 수 있습니다."
+
+    peers = [
+        uid for uid, p in game["players"].items()
+        if uid != sender_uid and p["alive"] and p["role"] == role
+    ]
+    if not peers:
+        return False, f"⚠️ 현재 생존한 다른 {role} 동료가 없습니다."
+
+    icon = "🤝" if role == "마피아" else "🕵️"
+    relay_msg = f"{icon} [{role} 무전 - {sender['name']}]: {message_text}"
+    delivered = 0
+    for peer_uid in peers:
+        if push_text(peer_uid, relay_msg):
+            delivered += 1
+
+    if delivered == 0:
+        return False, "⚠️ 동료에게 메시지를 전달하지 못했습니다. 동료가 봇을 친구 추가했는지 확인해 주세요."
+    return True, f"✅ {role} 동료 {delivered}명에게 메시지를 전달했습니다."
+
+
 def check_winner(game: dict) -> str | None:
     alive_mafia = sum(1 for p in game["players"].values() if p["alive"] and p["role"] == "마피아")
     alive_citizen = sum(1 for p in game["players"].values() if p["alive"] and p["role"] != "마피아")
@@ -264,8 +298,8 @@ def start_intro_phase(group_id: str, game: dict) -> None:
     push_text(
         group_id,
         f"⏱️ 게임 시작! 동료 확인 및 연락 시간입니다. (제한시간: 1분)\n"
-        f"마피아와 경찰은 1:1 메시지를 확인하고 연락을 준비해 주세요.\n"
-        f"1분 뒤 자동으로 1일차 밤(3분)이 시작됩니다.\n\n{format_player_list(game)}",
+        f"마피아와 경찰은 지금 1분간 1:1 채팅에서 `/무전 [메시지]`로 동료와 연락할 수 있습니다.\n"
+        f"1분 뒤 자동으로 1일차 밤(2분)이 시작됩니다.\n\n{format_player_list(game)}",
     )
     schedule_phase_timers(
         group_id,
@@ -281,7 +315,8 @@ def start_day_phase(group_id: str, game: dict, morning_msg: str = "") -> None:
     game["votes"] = {}
     body = (
         f"☀️ {game['day']}일차 낮이 되었습니다! (토론시간: 5분)\n"
-        f"자유롭게 토론해 주세요. 바로 투표하려면 `/투표진행`을 입력하세요.\n\n{format_player_list(game)}"
+        f"자유롭게 토론해 주세요. (낮 토론 중에는 `/무전` 사용 불가)\n"
+        f"바로 투표하려면 `/투표진행`을 입력하세요.\n\n{format_player_list(game)}"
     )
     msg = f"{morning_msg}\n\n{body}" if morning_msg else body
     push_text(group_id, msg)
@@ -330,7 +365,10 @@ def resolve_vote_phase(group_id: str, game: dict) -> None:
         else:
             exec_uid = top[0]
             game["players"][exec_uid]["alive"] = False
-            vote_result_msg = f"⚖️ 투표 결과 [{game['players'][exec_uid]['name']}]님이 처형되었습니다. 💀"
+            vote_result_msg = (
+                f"⚖️ 투표 결과 [{game['players'][exec_uid]['name']}]님이 처형되었습니다. 💀\n"
+                f"🔇 사망한 플레이어는 말할 수 없습니다."
+            )
 
     winner = check_winner(game)
     if winner:
@@ -354,7 +392,8 @@ def start_night_phase(group_id: str, game: dict) -> None:
     player_list_str = format_player_list(game)
     push_text(
         group_id,
-        f"🌙 {game['day']}일차 밤이 되었습니다. (제한시간: 3분)\n"
+        f"🌙 {game['day']}일차 밤이 되었습니다. (제한시간: 2분)\n"
+        f"🔇 밤에는 채팅창에서 말할 수 없습니다!\n"
         f"마피아(/킬), 경찰(/조사), 의사(/치료)는 봇과의 1:1 채팅에서 닉네임을 입력해 주세요.\n\n{player_list_str}",
     )
 
@@ -363,11 +402,25 @@ def start_night_phase(group_id: str, game: dict) -> None:
             continue
         role = p["role"]
         if role == "마피아":
-            push_text(uid, f"🔫 [마피아 전용] 처치할 대상의 닉네임을 입력하세요. (3분)\n예) /킬 홍길동\n\n{player_list_str}")
+            push_text(
+                uid,
+                f"🔫 [마피아 전용] 처치할 대상의 닉네임을 입력하세요. (2분)\n"
+                f"예) /킬 홍길동 (하루 1명 습격, 마지막 입력 대상 적용)\n"
+                f"동료 연락: /무전 [할 말]\n\n{player_list_str}",
+            )
         elif role == "경찰":
-            push_text(uid, f"🔍 [경찰 전용] 조사할 대상의 닉네임을 입력하세요. (3분)\n예) /조사 김철수\n\n{player_list_str}")
+            push_text(
+                uid,
+                f"🔍 [경찰 전용] 조사할 대상의 닉네임을 입력하세요. (2분)\n"
+                f"예) /조사 김철수\n"
+                f"동료 연락: /무전 [할 말]\n\n{player_list_str}",
+            )
         elif role == "의사":
-            push_text(uid, f"💉 [의사 전용] 치료할 대상의 닉네임을 입력하세요. (3분)\n예) /치료 이영희\n\n{player_list_str}")
+            push_text(
+                uid,
+                f"💉 [의사 전용] 치료할 대상의 닉네임을 입력하세요. (2분)\n"
+                f"예) /치료 이영희\n\n{player_list_str}",
+            )
 
     schedule_phase_timers(
         group_id,
@@ -404,7 +457,8 @@ def resolve_night_phase(group_id: str, game: dict) -> None:
         game["players"][kill_uid]["alive"] = False
         morning_msg = (
             f"☀️ {game['day']}일차 아침이 밝았습니다.\n"
-            f"어젯밤 [{game['players'][kill_uid]['name']}]님이 마피아에게 습격당해 사망했습니다. 💀"
+            f"어젯밤 [{game['players'][kill_uid]['name']}]님이 마피아에게 습격당해 사망했습니다. 💀\n"
+            f"🔇 사망한 플레이어는 말할 수 없습니다."
         )
     else:
         morning_msg = (
@@ -422,7 +476,7 @@ def resolve_night_phase(group_id: str, game: dict) -> None:
 
 @app.route("/", methods=["GET"])
 def health():
-    return "ABYSS 4P Mafia Bot is running.", 200
+    return "ABYSS 12P Mafia Bot is running.", 200
 
 
 @app.route("/callback", methods=["POST"])
@@ -444,15 +498,17 @@ def handle_message(event):
     user_id = getattr(source, "user_id", None)
     group_id = getattr(source, "group_id", None)
     text = (event.message.text or "").strip()
-    if not text.startswith("/") or not user_id:
+    if not text or not user_id:
         return
-
-    parts = text.split(maxsplit=1)
-    cmd = parts[0]
-    arg = parts[1].strip() if len(parts) > 1 else ""
 
     # 1. 그룹 채팅방 명령어
     if group_id:
+        if not text.startswith("/"):
+            return
+        parts = text.split(maxsplit=1)
+        cmd = parts[0]
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
         with game_lock:
             game = games.get(group_id)
 
@@ -474,7 +530,7 @@ def handle_message(event):
                 }
                 reply_text(
                     event.reply_token,
-                    f"🎭 마피아 게임 모집을 시작합니다! (정원 {REQUIRED_PLAYERS}명)\n"
+                    f"🎭 마피아 게임 모집을 시작합니다! (정원 {REQUIRED_PLAYERS}명: 마피아 3 · 경찰 2 · 의사 1 · 시민 6)\n"
                     f"참가하려면 `/참가`를 입력하세요.",
                 )
                 return
@@ -533,7 +589,7 @@ def handle_message(event):
                         msg = (
                             f"🎭 당신의 직업은 [마피아]입니다.\n"
                             f"🤝 마피아 동료: {peer_str}\n"
-                            f"지금부터 1분 동안 동료 확인 및 연락/작전 상의 시간입니다."
+                            f"지금부터 1분 동안 `/무전 [메시지]`로 동료와 연락할 수 있습니다."
                         )
                     elif role == "경찰":
                         peers = [n for n in police_names if n != my_name]
@@ -541,7 +597,7 @@ def handle_message(event):
                         msg = (
                             f"🎭 당신의 직업은 [경찰]입니다.\n"
                             f"🕵️ 경찰 동료: {peer_str}\n"
-                            f"지금부터 1분 동안 동료 확인 및 연락/작전 상의 시간입니다."
+                            f"지금부터 1분 동안 `/무전 [메시지]`로 동료와 연락할 수 있습니다."
                         )
                     else:
                         msg = f"🎭 당신의 직업은 [{role}]입니다."
@@ -556,7 +612,7 @@ def handle_message(event):
 
                 reply_text(
                     event.reply_token,
-                    "🎭 4명 직업 배정(의사 1 · 경찰 1 · 마피아 1 · 시민 1)이 완료되었습니다! 1:1 채팅을 확인해 주세요.",
+                    "🎭 12명 직업 배정(마피아 3 · 경찰 2 · 의사 1 · 시민 6)이 완료되었습니다! 1:1 채팅을 확인해 주세요.",
                 )
                 start_intro_phase(group_id, game)
                 return
@@ -612,12 +668,29 @@ def handle_message(event):
                     reply_text(event.reply_token, "🛑 마피아 게임을 강제 종료했습니다.")
                 return
 
-    # 2. 1:1 개인 채팅 명령어 (직업별 밤 행동 전용)
+    # 2. 1:1 개인 채팅 명령어 (동료 무전 중계 및 직업별 밤 행동 전용)
     else:
         with game_lock:
             gid = user_active_game.get(user_id)
             game = games.get(gid) if gid else None
-            if not game or game["phase"] != "NIGHT":
+            if not game or game["phase"] == "RECRUITING":
+                return
+
+            if not text.startswith("/"):
+                return
+            parts = text.split(maxsplit=1)
+            cmd = parts[0]
+            arg = parts[1].strip() if len(parts) > 1 else ""
+
+            if cmd == "/무전":
+                if not arg:
+                    reply_text(event.reply_token, "⚠️ 동료에게 보낼 메시지를 입력해 주세요. 예) /무전 오늘 밤 누구 노릴까?")
+                    return
+                _, status_msg = relay_to_peers(game, user_id, arg)
+                reply_text(event.reply_token, status_msg)
+                return
+
+            if game["phase"] != "NIGHT":
                 return
 
             player = game["players"].get(user_id)
