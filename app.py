@@ -1,7 +1,9 @@
 import logging
 import os
 import random
+import re
 import threading
+import unicodedata
 import uuid
 from dotenv import load_dotenv
 from flask import Flask, request, abort
@@ -34,10 +36,10 @@ ROLE_COUNTS = {
     "시민": 1,
 }
 
-INTRO_DURATION_SEC = 60    # 게임 시작 직후 동료 확인 및 연락 시간 1분
-DAY_DURATION_SEC = 180      # 낮 3분
-VOTE_DURATION_SEC = 20      # 투표시간 20초
-NIGHT_DURATION_SEC = 60     # 밤 1분
+INTRO_DURATION_SEC = 60     # 게임 시작 직후 동료 확인 및 연락 시간 1분
+DAY_DURATION_SEC = 300      # 낮 5분
+VOTE_DURATION_SEC = 60      # 투표시간 1분
+NIGHT_DURATION_SEC = 180    # 밤 3분
 WARNING_LEAD_SEC = 10       # 종료 10초 전 예고
 
 app = Flask(__name__)
@@ -123,18 +125,67 @@ def format_final_roles(game: dict) -> str:
     return "\n".join(lines)
 
 
-def find_player_by_name(game: dict, name_query: str) -> str | None:
-    """닉네임으로 플레이어 user_id 검색 (정확 일치 우선, 공백 제거/대소문자 무시 보조)"""
-    cleaned = name_query.strip()
+def _normalize_alnum(text: str) -> str:
+    """NFKC 정규화 후 한글/영문/숫자만 소문자로 추출"""
+    normalized = unicodedata.normalize("NFKC", text or "").lower()
+    return "".join(re.findall(r"[가-힣a-z0-9]+", normalized))
+
+
+def _extract_leading_core_name(text: str) -> str:
+    """닉네임 앞부분에 붙은 핵심 글자(한글/영문/숫자 연속 구간) 추출"""
+    normalized = unicodedata.normalize("NFKC", text or "").lower()
+    m = re.match(r"^\s*([가-힣a-z0-9]+)", normalized)
+    return m.group(1) if m else ""
+
+
+def find_player_by_name(game: dict, name_query: str, prefer_alive: bool = False) -> str | None:
+    """닉네임으로 플레이어 user_id 검색 (원문 일치 -> 공백/대소문자 무시 -> 핵심 이름/접두사/포함 순)"""
+    cleaned = (name_query or "").strip()
     if not cleaned:
         return None
-    for uid, p in game["players"].items():
-        if p["name"] == cleaned:
+
+    candidates = list(game["players"].items())
+    if prefer_alive:
+        alive_only = [(uid, p) for uid, p in candidates if p["alive"]]
+        if alive_only:
+            candidates = alive_only
+
+    # 1. 정확 일치
+    for uid, p in candidates:
+        if p["name"].strip() == cleaned:
             return uid
-    norm = cleaned.replace(" ", "").lower()
-    for uid, p in game["players"].items():
-        if p["name"].replace(" ", "").lower() == norm:
+
+    # 2. 공백 및 대소문자 무시 일치
+    norm_query = cleaned.replace(" ", "").lower()
+    for uid, p in candidates:
+        if p["name"].replace(" ", "").lower() == norm_query:
             return uid
+
+    # 3. 이모지/위첨자/특수문자 제거 후 핵심 문자열 완전 일치
+    core_query = _normalize_alnum(cleaned)
+    if not core_query:
+        return None
+
+    for uid, p in candidates:
+        if _normalize_alnum(p["name"]) == core_query:
+            return uid
+
+    # 4. 닉네임 앞부분 핵심 이름과 일치 (예: '유리🦭⁰⁹' -> '유리')
+    for uid, p in candidates:
+        if _extract_leading_core_name(p["name"]) == core_query:
+            return uid
+
+    # 5. 핵심 문자열이 포함된 닉네임 매칭 (가장 짧은 닉네임 우선)
+    substring_matches: list[tuple[int, str]] = []
+    for uid, p in candidates:
+        core_name = _normalize_alnum(p["name"])
+        if core_query in core_name:
+            substring_matches.append((len(core_name), uid))
+
+    if substring_matches:
+        substring_matches.sort(key=lambda item: item[0])
+        return substring_matches[0][1]
+
     return None
 
 
@@ -214,7 +265,7 @@ def start_intro_phase(group_id: str, game: dict) -> None:
         group_id,
         f"⏱️ 게임 시작! 동료 확인 및 연락 시간입니다. (제한시간: 1분)\n"
         f"마피아와 경찰은 1:1 메시지를 확인하고 연락을 준비해 주세요.\n"
-        f"1분 뒤 자동으로 1일차 밤이 시작됩니다.\n\n{format_player_list(game)}",
+        f"1분 뒤 자동으로 1일차 밤(3분)이 시작됩니다.\n\n{format_player_list(game)}",
     )
     schedule_phase_timers(
         group_id,
@@ -229,7 +280,7 @@ def start_day_phase(group_id: str, game: dict, morning_msg: str = "") -> None:
     game["phase"] = "DAY"
     game["votes"] = {}
     body = (
-        f"☀️ {game['day']}일차 낮이 되었습니다! (토론시간: 3분)\n"
+        f"☀️ {game['day']}일차 낮이 되었습니다! (토론시간: 5분)\n"
         f"자유롭게 토론해 주세요. 바로 투표하려면 `/투표진행`을 입력하세요.\n\n{format_player_list(game)}"
     )
     msg = f"{morning_msg}\n\n{body}" if morning_msg else body
@@ -239,7 +290,7 @@ def start_day_phase(group_id: str, game: dict, morning_msg: str = "") -> None:
         game,
         DAY_DURATION_SEC,
         start_vote_phase,
-        warning_msg="⏳ 낮이 끝나기 10초 전입니다! 곧 투표시간이 시작됩니다.",
+        warning_msg="⏳ 낮이 끝나기 10초 전입니다! 곧 투표시간(1분)이 시작됩니다.",
     )
 
 
@@ -249,10 +300,16 @@ def start_vote_phase(group_id: str, game: dict) -> None:
     game["votes"] = {}
     push_text(
         group_id,
-        f"🗳️ 투표시간입니다! (제한시간: 20초)\n"
+        f"🗳️ 투표시간입니다! (제한시간: 1분)\n"
         f"`/투표 [닉네임]`으로 처형할 사람을 입력해 주세요.\n\n{format_player_list(game)}",
     )
-    schedule_phase_timers(group_id, game, VOTE_DURATION_SEC, resolve_vote_phase)
+    schedule_phase_timers(
+        group_id,
+        game,
+        VOTE_DURATION_SEC,
+        resolve_vote_phase,
+        warning_msg="⏳ 투표시간이 끝나기 10초 전입니다! 투표를 마무리해 주세요.",
+    )
 
 
 def resolve_vote_phase(group_id: str, game: dict) -> None:
@@ -260,7 +317,7 @@ def resolve_vote_phase(group_id: str, game: dict) -> None:
     votes = game["votes"]
 
     if not votes:
-        vote_result_msg = "⏰ 투표시간(20초)이 종료되었습니다. 투표가 없어 아무도 처형되지 않았습니다."
+        vote_result_msg = "⏰ 투표시간(1분)이 종료되었습니다. 투표가 없어 아무도 처형되지 않았습니다."
     else:
         counts: dict[str, int] = {}
         for t_uid in votes.values():
@@ -297,7 +354,7 @@ def start_night_phase(group_id: str, game: dict) -> None:
     player_list_str = format_player_list(game)
     push_text(
         group_id,
-        f"🌙 {game['day']}일차 밤이 되었습니다. (제한시간: 1분)\n"
+        f"🌙 {game['day']}일차 밤이 되었습니다. (제한시간: 3분)\n"
         f"마피아(/킬), 경찰(/조사), 의사(/치료)는 봇과의 1:1 채팅에서 닉네임을 입력해 주세요.\n\n{player_list_str}",
     )
 
@@ -306,11 +363,11 @@ def start_night_phase(group_id: str, game: dict) -> None:
             continue
         role = p["role"]
         if role == "마피아":
-            push_text(uid, f"🔫 [마피아 전용] 처치할 대상의 닉네임을 입력하세요. (1분)\n예) /킬 홍길동\n\n{player_list_str}")
+            push_text(uid, f"🔫 [마피아 전용] 처치할 대상의 닉네임을 입력하세요. (3분)\n예) /킬 홍길동\n\n{player_list_str}")
         elif role == "경찰":
-            push_text(uid, f"🔍 [경찰 전용] 조사할 대상의 닉네임을 입력하세요. (1분)\n예) /조사 김철수\n\n{player_list_str}")
+            push_text(uid, f"🔍 [경찰 전용] 조사할 대상의 닉네임을 입력하세요. (3분)\n예) /조사 김철수\n\n{player_list_str}")
         elif role == "의사":
-            push_text(uid, f"💉 [의사 전용] 치료할 대상의 닉네임을 입력하세요. (1분)\n예) /치료 이영희\n\n{player_list_str}")
+            push_text(uid, f"💉 [의사 전용] 치료할 대상의 닉네임을 입력하세요. (3분)\n예) /치료 이영희\n\n{player_list_str}")
 
     schedule_phase_timers(
         group_id,
@@ -515,13 +572,13 @@ def handle_message(event):
                     reply_text(event.reply_token, "⚠️ 낮 시간에만 `/투표진행`으로 투표시간을 시작할 수 있습니다.")
                     return
 
-                reply_text(event.reply_token, "🗳️ 토론을 마치고 투표시간으로 전환합니다.")
+                reply_text(event.reply_token, "🗳️ 토론을 마치고 투표시간(1분)으로 전환합니다.")
                 start_vote_phase(group_id, game)
                 return
 
             if cmd == "/투표":
                 if not game or game["phase"] != "VOTE":
-                    reply_text(event.reply_token, "⚠️ 지금은 투표시간이 아닙니다. 투표시간(20초)에 투표해 주세요.")
+                    reply_text(event.reply_token, "⚠️ 지금은 투표시간이 아닙니다. 투표시간(1분)에 투표해 주세요.")
                     return
                 if user_id not in game["players"] or not game["players"][user_id]["alive"]:
                     reply_text(event.reply_token, "⚠️ 생존한 참가자만 투표할 수 있습니다.")
@@ -530,9 +587,9 @@ def handle_message(event):
                     reply_text(event.reply_token, "⚠️ 투표할 대상의 닉네임을 입력해 주세요. 예) /투표 홍길동")
                     return
 
-                target_uid = find_player_by_name(game, arg)
+                target_uid = find_player_by_name(game, arg, prefer_alive=True)
                 if not target_uid:
-                    reply_text(event.reply_token, f"⚠️ '{arg}' 닉네임을 가진 참가자를 찾을 수 없습니다.")
+                    reply_text(event.reply_token, f"⚠️ '{arg}' 닉네임을 가진 생존 참가자를 찾을 수 없습니다.")
                     return
                 if not game["players"][target_uid]["alive"]:
                     reply_text(event.reply_token, "⚠️ 이미 사망한 플레이어입니다.")
@@ -585,9 +642,9 @@ def handle_message(event):
                 reply_text(event.reply_token, f"⚠️ 대상의 닉네임을 입력해 주세요. 예) {cmd} 홍길동")
                 return
 
-            target_uid = find_player_by_name(game, arg)
+            target_uid = find_player_by_name(game, arg, prefer_alive=True)
             if not target_uid:
-                reply_text(event.reply_token, f"⚠️ '{arg}' 닉네임을 가진 참가자를 찾을 수 없습니다.")
+                reply_text(event.reply_token, f"⚠️ '{arg}' 닉네임을 가진 생존 참가자를 찾을 수 없습니다.")
                 return
             if not game["players"][target_uid]["alive"]:
                 reply_text(event.reply_token, "⚠️ 이미 사망한 플레이어입니다.")
