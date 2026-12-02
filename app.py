@@ -3,6 +3,7 @@ import os
 import random
 import re
 import threading
+import time
 import unicodedata
 import uuid
 from dotenv import load_dotenv
@@ -251,6 +252,8 @@ def schedule_phase_timers(
     cancel_phase_timers(game)
     phase_id = str(uuid.uuid4())
     game["phase_id"] = phase_id
+    game["phase_started_at"] = time.monotonic()
+    game["phase_duration_sec"] = duration_sec
 
     if warning_msg and duration_sec > WARNING_LEAD_SEC:
         def _on_warn():
@@ -276,6 +279,14 @@ def schedule_phase_timers(
     et.daemon = True
     game["end_timer"] = et
     et.start()
+
+
+def get_remaining_sec(game: dict) -> int:
+    started = game.get("phase_started_at")
+    duration = game.get("phase_duration_sec", 0)
+    if started is None or duration <= 0:
+        return 0
+    return max(0, int(duration - (time.monotonic() - started)))
 
 
 def cleanup_game(group_id: str, game: dict) -> None:
@@ -336,7 +347,8 @@ def start_vote_phase(group_id: str, game: dict) -> None:
     push_text(
         group_id,
         f"🗳️ 투표시간입니다! (제한시간: 1분)\n"
-        f"`/투표 [닉네임]`으로 처형할 사람을 입력해 주세요.\n\n{format_player_list(game)}",
+        f"`/투표 [닉네임]`으로 처형할 사람을 입력해 주세요.\n"
+        f"미투표자 확인: `/투표현황` (한 명이 투표를 안 해도 1분 뒤 현재까지 표로 집계됩니다.)\n\n{format_player_list(game)}",
     )
     schedule_phase_timers(
         group_id,
@@ -348,8 +360,11 @@ def start_vote_phase(group_id: str, game: dict) -> None:
 
 
 def resolve_vote_phase(group_id: str, game: dict) -> None:
+    if game.get("phase") != "VOTE":
+        return
     cancel_phase_timers(game)
-    votes = game["votes"]
+    alive_uids = {uid for uid, p in game["players"].items() if p["alive"]}
+    votes = {uid: target for uid, target in game.get("votes", {}).items() if uid in alive_uids}
 
     if not votes:
         vote_result_msg = "⏰ 투표시간(1분)이 종료되었습니다. 투표가 없어 아무도 처형되지 않았습니다."
@@ -433,6 +448,8 @@ def start_night_phase(group_id: str, game: dict) -> None:
 
 
 def resolve_night_phase(group_id: str, game: dict) -> None:
+    if game.get("phase") != "NIGHT":
+        return
     cancel_phase_timers(game)
     kill_uid = game["night_actions"]["kill"]
     heal_uid = game["night_actions"]["heal"]
@@ -520,6 +537,8 @@ def handle_message(event):
                 games[group_id] = {
                     "phase": "RECRUITING",
                     "phase_id": None,
+                    "phase_started_at": None,
+                    "phase_duration_sec": 0,
                     "end_timer": None,
                     "warn_timer": None,
                     "day": 1,
@@ -632,6 +651,22 @@ def handle_message(event):
 
                 reply_text(event.reply_token, "🗳️ 토론을 마치고 투표시간(1분)으로 전환합니다.")
                 start_vote_phase(group_id, game)
+                return
+
+            if cmd == "/투표현황":
+                if not game or game["phase"] != "VOTE":
+                    reply_text(event.reply_token, "⚠️ 지금은 투표시간이 아닙니다.")
+                    return
+                alive_uids = [uid for uid in game["order"] if game["players"][uid]["alive"]]
+                votes = game.get("votes", {})
+                unvoted_names = [game["players"][uid]["name"] for uid in alive_uids if uid not in votes]
+                rem_sec = get_remaining_sec(game)
+                unvoted_str = ", ".join(unvoted_names) if unvoted_names else "없음(전원 완료)"
+                reply_text(
+                    event.reply_token,
+                    f"🗳️ 투표 현황 ({len(votes)}/{len(alive_uids)}명 완료 · 남은 시간 {rem_sec}초)\n"
+                    f"⏳ 미투표자: {unvoted_str}",
+                )
                 return
 
             if cmd == "/투표":
